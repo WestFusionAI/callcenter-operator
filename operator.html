@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>担当者パネル — room-per-phone</title>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background:#111; color:#eee; }
+  header { padding: 10px 16px; background:#1b1b1b; display:flex; gap:12px; align-items:center; }
+  button { padding:8px 16px; font-size:15px; border:0; border-radius:6px; cursor:pointer; }
+  #join { background:#2e7d32; color:#fff; } #leave { background:#c62828; color:#fff; }
+  #stage { display:flex; gap:16px; padding:16px; }
+  video { width:360px; background:#000; border-radius:8px; }
+  #log { font-family:monospace; font-size:12px; white-space:pre-wrap; padding:0 16px 16px;
+         color:#9ad; max-height:30vh; overflow:auto; }
+  .pill { padding:3px 10px; border-radius:999px; font-size:12px; }
+  .on { background:#2e7d32; } .off { background:#555; }
+</style>
+</head>
+<body>
+<header>
+  <strong>担当者パネル</strong>
+  <span id="room" class="pill off">room: ?</span>
+  <span id="state" class="pill off">未接続</span>
+  <input id="url" value="ws://localhost:7880" size="22">
+  <button id="join">通話に入る（マイク許可）</button>
+  <button id="leave">退出</button>
+</header>
+<div id="stage">
+  <div><div>📱 スマホ画面（Phone B）</div><video id="remoteVideo" autoplay playsinline></video></div>
+  <div><div>🔊 相手の声＝下の音声で再生</div><audio id="remoteAudio" autoplay></audio></div>
+</div>
+<div id="log"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const log = (m) => { const el=$("log"); if(el){ el.textContent += m + "\n"; el.scrollTop = 1e9; } };
+// ★ライブラリ(CDN)の読込に失敗していたら、原因を画面に大きく出す（無反応の正体を可視化）
+if (typeof LivekitClient === "undefined") {
+  document.body.insertAdjacentHTML("afterbegin",
+    "<div style='background:#c62828;color:#fff;padding:16px;font-size:16px;font-weight:bold'>"
+    + "❌ LiveKitライブラリの読込に失敗しました（このPCがインターネット未接続の可能性が高い）。"
+    + "→ ホストPCでライブラリをローカル配信に切り替える必要があります。</div>");
+  throw new Error("LivekitClient not loaded (CDN unreachable?)");
+}
+const { Room, RoomEvent, Track } = LivekitClient;
+const qp = new URLSearchParams(location.search);
+const roomName = qp.get("room") || "room-pixel-B";
+$("room").textContent = "room: " + roomName;
+// LiveKit WS URL: ?url= 指定が最優先(Cloud=wss://...)。無ければ自ホスト:7880(自前サーバー時)。
+const urlQ = qp.get("url");
+$("url").value = urlQ || ("ws://" + location.hostname + ":7880");
+log("✅ ページ読込OK  room=" + roomName + "  url=" + $("url").value);
+
+// dev トークンはサーバ無しでブラウザ生成できないため、開発中は host 側の token を流用するか
+// livekit-server の dev key で簡易発行する。ここでは ?token= で受け取る方式 + 簡易発行を併用。
+async function devToken(identity) {
+  const fromQ = qp.get("token");
+  if (fromQ) return fromQ;
+  // 簡易: ローカル token サーバ (token_server.py) があれば叩く
+  const r = await fetch(`http://${location.hostname}:8001/token?room=${roomName}&identity=${identity}`).catch(()=>null);
+  if (r && r.ok) return (await r.json()).token;
+  throw new Error("token 取得失敗: token_server.py を起動するか ?token= を付与してください");
+}
+
+let room;
+$("join").onclick = async () => {
+  $("join").disabled = true;
+  try {
+    const token = await devToken("operator-" + Math.floor(performance.now()));
+    // ★relay用途のDSP設定: 雑音は抑えたいのでNS=ON、ヘッドホン前提でAEC=ON、
+    //   ただし声をフェードさせる主犯のAGC(オートゲイン)だけOFF。
+    room = new Room({ adaptiveStream: true, dynacast: true,
+      audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+      // ★DTX(無音時送信停止)が声をぶつ切りにするので無効化。REDでパケットロス耐性。
+      publishDefaults: { dtx: false, red: true } });
+    room.on(RoomEvent.TrackSubscribed, (track) => {
+      if (track.kind === Track.Kind.Video) track.attach($("remoteVideo"));
+      if (track.kind === Track.Kind.Audio) track.attach($("remoteAudio"));
+      log("subscribed: " + track.kind);
+    });
+    room.on(RoomEvent.Disconnected, () => { $("state").textContent="切断"; $("state").className="pill off"; });
+    log("LiveKitサーバーへ接続中… " + $("url").value);
+    await room.connect($("url").value, token);
+    $("state").textContent = "接続OK(受話)"; $("state").className = "pill on";
+    log("✅ connected: room=" + roomName + " — 相手の声が下の🔊音声で再生されます");
+    // 送話(マイク)は受話テストには不要。平文HTTP+LAN IP だとマイク許可に制約があるため、
+    // 失敗しても受話は継続する（マイク許可エラーで受話まで止めない）。
+    try {
+      await room.localParticipant.setMicrophoneEnabled(true);
+      log("🎤 マイクON（送話も有効）");
+    } catch (micErr) {
+      log("⚠ マイクは無効（受話のみで継続OK・聞くだけならこれで十分）: " + micErr.message);
+    }
+  } catch (e) { log("❌ 接続ERROR: " + e.message); $("join").disabled = false; }
+};
+$("leave").onclick = async () => { if (room) await room.disconnect(); };
+</script>
+</body>
+</html>
