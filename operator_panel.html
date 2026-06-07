@@ -142,21 +142,40 @@ class PhoneCard {
       sc.appendChild(d);
       setTimeout(() => d.remove(), 350);
     };
-    sc.addEventListener("pointerdown", (e) => { e.preventDefault(); down = norm(e); dot(e); });
-    sc.addEventListener("pointerup", (e) => {
+    let moved = false, pointerHandled = false;
+    sc.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      try { sc.setPointerCapture(e.pointerId); } catch (_) {}  // ★pointerupを確実にscへ届ける
+      down = norm(e); moved = false; pointerHandled = false; dot(e);
+      this.log("· pointerdown");
+    });
+    sc.addEventListener("pointermove", (e) => {
       if (!down) return;
+      const m = norm(e);
+      if (Math.hypot(m.x - down.x, m.y - down.y) > 0.02) moved = true;
+    });
+    sc.addEventListener("pointerup", (e) => {
+      this.log("· pointerup");
+      if (!down) { this.log("· (downが無い)"); return; }
       const up = norm(e);
-      const dist = Math.hypot(up.x - down.x, up.y - down.y);
-      if (dist < 0.02) this.send({ type: "tap", x: up.x, y: up.y });
-      else this.send({ type: "swipe", x1: down.x, y1: down.y, x2: up.x, y2: up.y, ms: 200 });
-      down = null;
+      if (moved) this.send({ type: "swipe", x1: down.x, y1: down.y, x2: up.x, y2: up.y, ms: 200 });
+      else this.send({ type: "tap", x: up.x, y: up.y });
+      down = null; pointerHandled = true;
+    });
+    // 保険: pointerup が発火しない環境では click で tap を送る（二重送信はフラグで防止）。
+    sc.addEventListener("click", (e) => {
+      if (pointerHandled) { pointerHandled = false; return; }  // pointerupで処理済みなら送らない
+      const p = norm(e);
+      this.log("· click(保険)→tap");
+      this.send({ type: "tap", x: p.x, y: p.y });
     });
   }
 
   async connect() {
     const token = this.el.tok.value.trim();
     if (!token) { this.log("❌ JWTが空。?token_" + this.room + "= か入力欄に貼付"); return; }
-    this.el.join.disabled = true;
+    if (this.lk) { try { await this.lk.disconnect(); } catch (_) {} this.lk = null; }  // 再接続: 旧を切る
+    this.el.join.textContent = "接続中…";
     try {
       this.lk = new Room({
         adaptiveStream: true, dynacast: true,
@@ -190,13 +209,15 @@ class PhoneCard {
             this.el.mic.textContent = "🎤 マイクON中（クリックでOFF）"; this.log("🎤 送話ON"); }
       catch (e) { this.log("⚠ マイク不可（受話のみ継続）: " + e.message); }
     } catch (e) {
-      this.log("❌ 接続ERROR: " + e.message); this.setState("失敗", "bad"); this.el.join.disabled = false;
+      this.log("❌ 接続ERROR: " + e.message); this.setState("失敗", "bad");
+    } finally {
+      this.el.join.textContent = "接続"; this.el.join.disabled = false;  // 常に再接続できる
     }
   }
 
   async disconnect() { if (this.lk) await this.lk.disconnect(); }
   afterDisconnect() {
-    this.enableControls(false); this.el.join.disabled = false; this.lk = null; this.micOn = false;
+    this.enableControls(false); this.lk = null; this.micOn = false;
     this.el.mic.textContent = "🎤 マイクON（送話）";
   }
 
@@ -222,7 +243,7 @@ class PhoneCard {
 
   enableControls(on) {
     for (const k of ["leave","mic","wake","call","answer","hangup","mute","screenon"]) this.el[k].disabled = !on;
-    this.el.join.disabled = on;
+    // join(接続)は常に押せるまま＝いつでも再接続できる
   }
 }
 
