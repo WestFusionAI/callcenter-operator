@@ -140,14 +140,11 @@ function createCard(d) {
       <button class="btn-release" hidden>担当を解除</button>
     </div>
     <div class="held" hidden>
-      <div class="screen"><div class="hint">担当中：この枠をクリック=タップ / ドラッグ=スワイプ</div>
+      <div class="screen"><div class="hint">担当中：画面を直接タップ＝操作 / ドラッグ＝スワイプ</div>
         <img class="img" style="width:100%;height:100%;object-fit:contain;display:none;pointer-events:none"></div>
+      <div class="mini" style="color:#9ccc65;margin:6px 0">📲 発信・応答・切断は<b>画面の楽天リンクのボタンを直接タップ</b>してください</div>
       <div class="ctrls">
         <button class="btn-wake">💡 点灯</button>
-        <button class="call btn-call">📞 発信</button>
-        <button class="btn-answer">応答</button>
-        <button class="hang btn-hangup">⛔ 切断</button>
-        <button class="btn-mute">🔇 ミュート</button>
         <button class="btn-mic">🎤 マイクON</button>
       </div>
       <audio class="audio" autoplay></audio>
@@ -160,18 +157,13 @@ function createCard(d) {
     who: $(".who", el), claim: $(".btn-claim", el), release: $(".btn-release", el),
     held: $(".held", el), screen: $(".screen", el), hint: $(".hint", el), img: $(".img", el),
     audio: $(".audio", el), log: $(".log", el),
-    wake: $(".btn-wake", el), call: $(".btn-call", el), answer: $(".btn-answer", el),
-    hangup: $(".btn-hangup", el), mute: $(".btn-mute", el), mic: $(".btn-mic", el),
+    wake: $(".btn-wake", el), mic: $(".btn-mic", el),
   };
   cards[d.serial] = { el, refs };
   refs.cname.textContent = d.name; refs.serial.textContent = d.serial;
   refs.claim.onclick = () => lobbySend({ type: "claim", serial: d.serial, name: MY_NAME });
   refs.release.onclick = () => releasePhone(d.serial);
   refs.wake.onclick = () => sendPhone(d.serial, { type: "wake" });
-  refs.call.onclick = () => { const n = prompt("発信先の電話番号（半角）", ""); if (n) sendPhone(d.serial, { type: "call", number: n }); };
-  refs.answer.onclick = () => sendPhone(d.serial, { type: "answer" });
-  refs.hangup.onclick = () => sendPhone(d.serial, { type: "hangup" });
-  refs.mute.onclick = () => sendPhone(d.serial, { type: "mute" });
   refs.mic.onclick = () => toggleMic(d.serial);
   wireScreen(d.serial);
 }
