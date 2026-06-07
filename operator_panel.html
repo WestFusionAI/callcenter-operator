@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>オペレーターパネル（Cloud / room-per-phone）</title>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<style>
+  :root { --ok:#2e7d32; --off:#555; --bad:#c62828; --bg:#111; --card:#1b1b1b; }
+  body { font-family: system-ui, sans-serif; margin:0; background:var(--bg); color:#eee; }
+  header { padding:10px 16px; background:#181818; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header strong { font-size:17px; }
+  header input { padding:6px 8px; border-radius:6px; border:1px solid #444; background:#222; color:#eee; }
+  button { padding:7px 12px; font-size:14px; border:0; border-radius:6px; cursor:pointer; background:#37474f; color:#fff; }
+  button:disabled { opacity:.45; cursor:default; }
+  .grid { display:flex; flex-wrap:wrap; gap:16px; padding:16px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; width:380px; box-shadow:0 2px 8px #0006; }
+  .card h2 { margin:0 0 8px; font-size:16px; display:flex; align-items:center; gap:8px; }
+  .pill { padding:3px 10px; border-radius:999px; font-size:12px; background:var(--off); }
+  .pill.on { background:var(--ok); } .pill.bad { background:var(--bad); }
+  .row { display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap; }
+  .tokin { flex:1; min-width:140px; padding:6px 8px; border-radius:6px; border:1px solid #444; background:#222; color:#9ad; font-family:monospace; }
+  .screen { position:relative; width:100%; aspect-ratio:9/19.5; background:#000 center/contain no-repeat;
+            border-radius:8px; border:1px solid #333; cursor:crosshair; overflow:hidden; }
+  .screen .hint { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+                  color:#666; font-size:13px; text-align:center; padding:8px; }
+  .btns { display:flex; gap:6px; flex-wrap:wrap; }
+  .btns .call { background:var(--ok); } .btns .hang { background:var(--bad); }
+  .log { font-family:monospace; font-size:11px; white-space:pre-wrap; color:#9ad;
+         max-height:90px; overflow:auto; background:#0d0d0d; border-radius:6px; padding:6px; margin-top:8px; }
+  .mini { font-size:12px; color:#9aa; }
+</style>
+</head>
+<body>
+<header>
+  <strong>📞 オペレーターパネル</strong>
+  <span class="mini">LiveKit URL</span>
+  <input id="url" size="34" placeholder="wss://xxxx.livekit.cloud">
+  <span class="mini" id="lib"></span>
+</header>
+<div id="grid" class="grid"></div>
+
+<script>
+const $ = (s, r=document) => r.querySelector(s);
+// ---- ライブラリ読込チェック（無反応の正体を可視化）----
+if (typeof LivekitClient === "undefined") {
+  document.body.insertAdjacentHTML("afterbegin",
+    "<div style='background:#c62828;color:#fff;padding:16px;font-weight:bold'>"
+    + "❌ LiveKitライブラリ読込失敗（このPCがネット未接続の可能性）。</div>");
+  throw new Error("LivekitClient not loaded");
+}
+const { Room, RoomEvent, Track, DataPacket_Kind } = LivekitClient;
+$("#lib").textContent = "✅ lib OK";
+
+const qp = new URLSearchParams(location.search);
+// 既定URL=?url= 最優先。台数=?rooms=room-pixel-1,room-pixel-2（既定2台）。
+$("#url").value = qp.get("url") || "wss://callcenter-test-1p63r0f5.livekit.cloud";
+const rooms = (qp.get("rooms") || "room-pixel-1,room-pixel-2").split(",").map(s => s.trim()).filter(Boolean);
+
+// ?token_<room>= で各roomのJWTを手渡し可能（別NATでtoken_serverに届かない時用）。
+function tokenFromQuery(room) { return qp.get("token_" + room) || ""; }
+
+// 1カード=1スマホ=1room。受話(音声)＋遠隔操作(データチャネル)を担当。
+class PhoneCard {
+  constructor(room, idx) {
+    this.room = room; this.idx = idx; this.lk = null; this.micOn = false;
+    this.render();
+  }
+  log(m) { const el = this.el.log; el.textContent += m + "\n"; el.scrollTop = 1e9; }
+  setState(text, cls) { this.el.state.textContent = text; this.el.state.className = "pill " + (cls||""); }
+
+  render() {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <h2>📱 ${this.room} <span class="pill" data-state>未接続</span></h2>
+      <div class="row">
+        <input class="tokin" data-tok placeholder="このroomのJWTを貼付（?token_${this.room}=でも可）" value="${tokenFromQuery(this.room)}">
+        <button data-join>接続</button>
+        <button data-leave disabled>切断</button>
+      </div>
+      <div class="row">
+        <button data-mic disabled>🎤 マイクON（送話）</button>
+        <audio data-audio autoplay></audio>
+        <span class="mini">受話は自動再生（ヘッドホン必須）</span>
+      </div>
+      <div class="screen" data-screen><div class="hint">🖥 画面ONで端末画面を表示（S2で実装予定）<br>※今はこの枠をクリック/ドラッグ＝正規化タップ/スワイプを送信</div>
+        <img data-img style="width:100%;height:100%;object-fit:contain;display:none">
+      </div>
+      <div class="row btns">
+        <button data-wake disabled>💡 点灯</button>
+        <button class="call" data-call disabled>📞 発信</button>
+        <button data-answer disabled>応答</button>
+        <button class="hang" data-hangup disabled>⛔ 切断(端末)</button>
+        <button data-mute disabled>🔇 ミュート</button>
+        <button data-screenon disabled>🖥 画面ON</button>
+      </div>
+      <div class="log" data-log></div>`;
+    $("#grid").appendChild(card);
+    this.card = card;
+    this.el = {
+      state: $("[data-state]", card), tok: $("[data-tok]", card),
+      join: $("[data-join]", card), leave: $("[data-leave]", card),
+      mic: $("[data-mic]", card), audio: $("[data-audio]", card),
+      screen: $("[data-screen]", card), img: $("[data-img]", card),
+      wake: $("[data-wake]", card), call: $("[data-call]", card),
+      answer: $("[data-answer]", card), hangup: $("[data-hangup]", card),
+      mute: $("[data-mute]", card), screenon: $("[data-screenon]", card),
+      log: $("[data-log]", card),
+    };
+    this.el.join.onclick = () => this.connect();
+    this.el.leave.onclick = () => this.disconnect();
+    this.el.mic.onclick = () => this.toggleMic();
+    this.el.wake.onclick = () => this.send({ type: "wake" });
+    this.el.call.onclick = () => {
+      const n = prompt("発信先の電話番号を入力（半角）", "");
+      if (n) this.send({ type: "call", number: n });
+    };
+    this.el.answer.onclick = () => this.send({ type: "answer" });
+    this.el.hangup.onclick = () => this.send({ type: "hangup" });
+    this.el.mute.onclick = () => this.send({ type: "mute" });
+    this.el.screenon.onclick = () => this.send({ type: "screen_on" }); // host側S2で実装予定
+    this.wireScreenTouch();
+  }
+
+  // 画面枠のクリック=tap、ドラッグ=swipe。座標は枠内の正規化(0..1)で送る。
+  wireScreenTouch() {
+    const sc = this.el.screen;
+    let down = null;
+    const norm = (e) => {
+      const r = sc.getBoundingClientRect();
+      return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+               y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+    };
+    sc.addEventListener("mousedown", (e) => { down = norm(e); });
+    sc.addEventListener("mouseup", (e) => {
+      if (!down) return;
+      const up = norm(e);
+      const dist = Math.hypot(up.x - down.x, up.y - down.y);
+      if (dist < 0.02) this.send({ type: "tap", x: up.x, y: up.y });
+      else this.send({ type: "swipe", x1: down.x, y1: down.y, x2: up.x, y2: up.y, ms: 200 });
+      down = null;
+    });
+  }
+
+  async connect() {
+    const token = this.el.tok.value.trim();
+    if (!token) { this.log("❌ JWTが空。?token_" + this.room + "= か入力欄に貼付"); return; }
+    this.el.join.disabled = true;
+    try {
+      this.lk = new Room({
+        adaptiveStream: true, dynacast: true,
+        audioCaptureDefaults: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+        publishDefaults: { dtx: false, red: true },
+      });
+      this.lk.on(RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === Track.Kind.Audio) { track.attach(this.el.audio); this.log("🔊 受話トラック subscribed"); }
+        if (track.kind === Track.Kind.Video) { /* S2将来: 映像をimgでなくvideoで */ }
+      });
+      this.lk.on(RoomEvent.DataReceived, (payload) => {
+        // host→operator: 画面フレーム(PNG/JPEG base64)等。S2で実装予定。
+        try {
+          const msg = JSON.parse(new TextDecoder().decode(payload));
+          if (msg.type === "frame" && msg.b64) {
+            this.el.img.src = "data:image/jpeg;base64," + msg.b64;
+            this.el.img.style.display = "block";
+          }
+        } catch (_) {}
+      });
+      this.lk.on(RoomEvent.Disconnected, () => { this.setState("切断", ""); this.afterDisconnect(); });
+      this.log("接続中… " + $("#url").value);
+      await this.lk.connect($("#url").value, token);
+      this.setState("接続OK(受話)", "on");
+      this.log("✅ connected room=" + this.room);
+      this.enableControls(true);
+      // 送話マイクは任意（受話だけでも可）。secure context(https/localhost)必須。
+      try { await this.lk.localParticipant.setMicrophoneEnabled(true); this.micOn = true;
+            this.el.mic.textContent = "🎤 マイクON中（クリックでOFF）"; this.log("🎤 送話ON"); }
+      catch (e) { this.log("⚠ マイク不可（受話のみ継続）: " + e.message); }
+    } catch (e) {
+      this.log("❌ 接続ERROR: " + e.message); this.setState("失敗", "bad"); this.el.join.disabled = false;
+    }
+  }
+
+  async disconnect() { if (this.lk) await this.lk.disconnect(); }
+  afterDisconnect() {
+    this.enableControls(false); this.el.join.disabled = false; this.lk = null; this.micOn = false;
+    this.el.mic.textContent = "🎤 マイクON（送話）";
+  }
+
+  async toggleMic() {
+    if (!this.lk) return;
+    this.micOn = !this.micOn;
+    try {
+      await this.lk.localParticipant.setMicrophoneEnabled(this.micOn);
+      this.el.mic.textContent = this.micOn ? "🎤 マイクON中（クリックでOFF）" : "🎤 マイクON（送話）";
+      this.log(this.micOn ? "🎤 送話ON" : "🔇 送話OFF");
+    } catch (e) { this.log("⚠ マイク切替失敗: " + e.message); }
+  }
+
+  // 遠隔操作コマンドをデータチャネルでhost_agentへ（host側 --serial で adb 実行）。
+  async send(cmd) {
+    if (!this.lk) { this.log("⚠ 未接続: " + cmd.type); return; }
+    try {
+      const data = new TextEncoder().encode(JSON.stringify(cmd));
+      await this.lk.localParticipant.publishData(data, { reliable: true });
+      this.log("→ " + cmd.type + (cmd.type === "tap" ? ` (${cmd.x.toFixed(3)},${cmd.y.toFixed(3)})` : ""));
+    } catch (e) { this.log("⚠ 送信失敗 " + cmd.type + ": " + e.message); }
+  }
+
+  enableControls(on) {
+    for (const k of ["leave","mic","wake","call","answer","hangup","mute","screenon"]) this.el[k].disabled = !on;
+    this.el.join.disabled = on;
+  }
+}
+
+rooms.forEach((r, i) => new PhoneCard(r, i));
+</script>
+</body>
+</html>
